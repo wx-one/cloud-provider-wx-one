@@ -83,6 +83,7 @@ spec:
             - --cloud-provider=wxone
             - --cluster-name={{ .Values.clusterName }}
             - --controllers={{ if .Values.manageNodes }}cloud-node-controller,cloud-node-lifecycle-controller,{{ end }}service-lb-controller
+            - --node-monitor-period=1m
             - --leader-elect=true
             - --leader-elect-resource-name=wx-one-cloud-controller-manager
             - --leader-elect-resource-namespace={{ .Release.Namespace }}

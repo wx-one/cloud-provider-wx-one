@@ -44,7 +44,11 @@ load balancers; nodes on other hosts are left out, with an event at the Service.
 
 Only load balancers with the UID of the Service in their description are changed or
 deleted. An instance counts as deleted only when the API lists the project's instances
-without it; an error or an empty project never removes a node.
+without it; an error or an empty project never removes a node, and neither does a node
+name that matches no instance.
+
+A node that is not Ready is looked up once a minute, all of them with one request; Ready
+nodes every 5 minutes. A deleted instance's node is gone after about 2 minutes.
 
 ## Images
 

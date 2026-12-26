@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +19,7 @@ import (
 // fake behaves like the inventory where it matters: a floating IP in use
 // cannot be deleted, a VIP takes 8 ports, everything has an id.
 type fake struct {
+	lists       int
 	n           int
 	vms         []wxapi.Instance
 	unsupported []string
@@ -35,6 +37,7 @@ func (f *fake) call(name string) error {
 func (f *fake) id(p string) string { f.n++; return fmt.Sprintf("%s%d", p, f.n) }
 
 func (f *fake) Instances(context.Context) ([]wxapi.Instance, error) {
+	f.lists++
 	return f.vms, f.fail["Instances"]
 }
 func (f *fake) UnsupportedVMs(context.Context) ([]string, error) { return f.unsupported, nil }
@@ -405,12 +408,17 @@ func TestNodes(t *testing.T) {
 	f, c, _ := setup()
 	ctx := context.Background()
 	in := c.instances
+	clock := time.Now()
+	in.now = func() time.Time { clock = clock.Add(time.Hour); return clock } // every call asks
 	m, err := in.InstanceMetadata(ctx, node("n1", ""))
 	if err != nil || m.ProviderID != "wxone://vm-a" || m.Zone != "wx-dus-1" || len(m.NodeAddresses) != 2 {
 		t.Fatalf("%+v %v", m, err)
 	}
 	if ok, err := in.InstanceExists(ctx, node("n1", "gone")); ok || err != nil {
 		t.Fatal(ok, err)
+	}
+	if _, err := in.InstanceExists(ctx, node("other-name", "")); err == nil {
+		t.Fatal("a node that never had an instance taken as gone")
 	}
 	if off, _ := in.InstanceShutdown(ctx, node("n3", "vm-c")); !off {
 		t.Fatal("stopped VM not seen")
@@ -460,5 +468,52 @@ func TestMatchNodeOfAnotherProvider(t *testing.T) {
 	// the node controllers never act on such a node
 	if _, err := (&instances{}).InstanceExists(t.Context(), node); err == nil {
 		t.Error("InstanceExists answered for a node of another provider")
+	}
+}
+
+// The API is asked once per round, not per node.
+func TestOneListPerRound(t *testing.T) {
+	f, c, _ := setup()
+	ctx := context.Background()
+	in := c.instances
+	clock := time.Now()
+	in.now = func() time.Time { return clock }
+	round := func() {
+		for range 50 {
+			for _, n := range []*v1.Node{node("n1", "vm-a"), node("n3", "vm-c")} {
+				if ok, err := in.InstanceExists(ctx, n); !ok || err != nil {
+					t.Fatal(ok, err)
+				}
+				if _, err := in.InstanceShutdown(ctx, n); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	round()
+	clock = clock.Add(5 * time.Second)
+	round()
+	if f.lists != 1 {
+		t.Fatalf("%d lists for one round", f.lists)
+	}
+	// a new VM is found without waiting for the next round
+	f.vms = append(f.vms, wxapi.Instance{ID: "vm-d", Name: "n4", Status: "RUNNING"})
+	clock = clock.Add(10 * time.Second)
+	if m, err := in.InstanceMetadata(ctx, node("n4", "")); err != nil || m.ProviderID != "wxone://vm-d" || f.lists != 2 {
+		t.Fatal(m, err, f.lists)
+	}
+	// many nodes nobody knows share one look-up as well
+	for range 50 {
+		if ok, err := in.InstanceExists(ctx, node("x", "gone")); ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	if f.lists != 2 {
+		t.Fatalf("%d lists", f.lists)
+	}
+	clock = clock.Add(time.Minute)
+	round()
+	if f.lists != 3 {
+		t.Fatalf("%d lists after the next round", f.lists)
 	}
 }

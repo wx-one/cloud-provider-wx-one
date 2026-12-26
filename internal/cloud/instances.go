@@ -7,6 +7,8 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	cloudprovider "k8s.io/cloud-provider"
@@ -21,7 +23,46 @@ const (
 	statusStopped  = "STOPPED"
 )
 
-type instances struct{ api wxapi.API }
+// The node controllers ask per node, and per node that is not ready on every
+// round (--node-monitor-period, 1 minute in the chart): one list answers a
+// whole round. A node missing in it is looked up again before it counts as gone.
+const (
+	listMaxAge  = 50 * time.Second
+	listMinWait = 10 * time.Second
+)
+
+type instances struct {
+	api wxapi.API
+
+	mu   sync.Mutex
+	list []wxapi.Instance
+	at   time.Time
+	now  func() time.Time // tests
+}
+
+// all returns the project's instances, at most maxAge old.
+func (i *instances) all(ctx context.Context, maxAge time.Duration) ([]wxapi.Instance, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	now := time.Now
+	if i.now != nil {
+		now = i.now
+	}
+	if !i.at.IsZero() && now().Sub(i.at) < maxAge {
+		return i.list, nil
+	}
+	list, err := i.api.Instances(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// this controller runs on an instance itself: an empty project is the
+	// wrong project or the wrong API key, not a cluster without nodes
+	if len(list) == 0 {
+		return nil, errors.New("the project has no instances at all; check WX_ONE_PROJECT_ID and the API key")
+	}
+	i.list, i.at = list, now()
+	return list, nil
+}
 
 var _ cloudprovider.InstancesV2 = (*instances)(nil)
 
@@ -31,14 +72,15 @@ func (i *instances) find(ctx context.Context, node *v1.Node) (*wxapi.Instance, e
 	if id := node.Spec.ProviderID; id != "" && !strings.HasPrefix(id, providerPrefix) {
 		return nil, fmt.Errorf("node %s: provider ID %q is not from WX-ONE", node.Name, id)
 	}
-	all, err := i.api.Instances(ctx)
+	all, err := i.all(ctx, listMaxAge)
 	if err != nil {
 		return nil, err
 	}
-	// this controller runs on an instance itself: an empty project is the
-	// wrong project or the wrong API key, not a cluster without nodes
-	if len(all) == 0 {
-		return nil, errors.New("the project has no instances at all; check WX_ONE_PROJECT_ID and the API key")
+	if in, err := match(node, all); in != nil || err != nil {
+		return in, err
+	}
+	if all, err = i.all(ctx, listMinWait); err != nil {
+		return nil, err
 	}
 	return match(node, all)
 }
@@ -107,6 +149,10 @@ func nodeIPs(node *v1.Node) []string {
 
 func (i *instances) InstanceExists(ctx context.Context, node *v1.Node) (bool, error) {
 	in, err := i.find(ctx, node)
+	if in == nil && err == nil && node.Spec.ProviderID == "" {
+		// never matched, so its name may just differ from the instance's: not "gone"
+		return false, fmt.Errorf("node %s has no provider ID and no instance has its name; the node name must be the instance name", node.Name)
+	}
 	return in != nil, err
 }
 
