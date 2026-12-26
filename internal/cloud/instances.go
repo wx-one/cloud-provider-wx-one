@@ -23,35 +23,96 @@ const (
 	statusStopped  = "STOPPED"
 )
 
-// The node controllers ask per node, and per node that is not ready on every
-// round (--node-monitor-period, 1 minute in the chart): one list answers a
-// whole round. A node missing in it is looked up again before it counts as gone.
+// The node controllers ask per node: for all of them on every status update
+// (--node-status-update-frequency) and for those that are not ready on every
+// round (--node-monitor-period). One list answers all of them, and the longer
+// a node is not ready (a stopped VM), the older the list may be. A node missing
+// in it is looked up again before it counts as gone.
 const (
-	listMaxAge  = 50 * time.Second
+	// StatusUpdateFrequency and MonitorPeriod are the defaults of the flags.
+	StatusUpdateFrequency = time.Hour
+	MonitorPeriod         = time.Minute
+
+	listMaxAge  = 50 * time.Second // less than a round
 	listMinWait = 10 * time.Second
 )
+
+// notReadyMaxAge is how old the list may be for a node that has not been
+// ready for that long.
+func notReadyMaxAge(since time.Duration) time.Duration {
+	switch {
+	case since < 3*time.Minute:
+		return listMaxAge
+	case since < 10*time.Minute:
+		return 2 * time.Minute
+	case since < 30*time.Minute:
+		return 5 * time.Minute
+	}
+	return 15 * time.Minute
+}
+
+// notReady: when the controller began to ask about a node, and last did. It
+// only asks while the node is not ready, on every round.
+type notReady struct{ first, last time.Time }
 
 type instances struct {
 	api wxapi.API
 
-	mu   sync.Mutex
-	list []wxapi.Instance
-	at   time.Time
-	now  func() time.Time // tests
+	mu    sync.Mutex
+	list  []wxapi.Instance
+	at    time.Time
+	err   error // of the last request, at errAt
+	errAt time.Time
+	down  map[string]notReady // by node name and UID
+	now   func() time.Time    // tests
+}
+
+func (i *instances) clock() time.Time {
+	if i.now != nil {
+		return i.now()
+	}
+	return time.Now()
+}
+
+// downMaxAge notes that the controller asks about a node that is not ready
+// and returns how old the list may be for it.
+func (i *instances) downMaxAge(node *v1.Node) time.Duration {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	now := i.clock()
+	if i.down == nil {
+		i.down = map[string]notReady{}
+	}
+	for k, d := range i.down {
+		// not asked about for some rounds: ready again, or removed
+		if now.Sub(d.last) > 3*MonitorPeriod {
+			delete(i.down, k)
+		}
+	}
+	k := node.Name + "/" + string(node.UID)
+	d, ok := i.down[k]
+	if !ok {
+		d.first = now
+	}
+	d.last = now
+	i.down[k] = d
+	return notReadyMaxAge(now.Sub(d.first))
 }
 
 // all returns the project's instances, at most maxAge old.
 func (i *instances) all(ctx context.Context, maxAge time.Duration) ([]wxapi.Instance, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	now := time.Now
-	if i.now != nil {
-		now = i.now
-	}
-	if !i.at.IsZero() && now().Sub(i.at) < maxAge {
+	now := i.clock()
+	if !i.at.IsZero() && now.Sub(i.at) < maxAge {
 		return i.list, nil
 	}
+	// a failed request is not repeated for every node either
+	if i.err != nil && now.Sub(i.errAt) < listMinWait {
+		return nil, i.err
+	}
 	list, err := i.api.Instances(ctx)
+	i.err, i.errAt = err, now
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +121,7 @@ func (i *instances) all(ctx context.Context, maxAge time.Duration) ([]wxapi.Inst
 	if len(list) == 0 {
 		return nil, errors.New("the project has no instances at all; check WX_ONE_PROJECT_ID and the API key")
 	}
-	i.list, i.at = list, now()
+	i.list, i.at = list, now
 	return list, nil
 }
 
@@ -68,11 +129,11 @@ var _ cloudprovider.InstancesV2 = (*instances)(nil)
 
 // find returns the instance of a node, or nil when it is certainly gone:
 // the controller then removes the node. So everything unclear is an error.
-func (i *instances) find(ctx context.Context, node *v1.Node) (*wxapi.Instance, error) {
+func (i *instances) find(ctx context.Context, node *v1.Node, maxAge time.Duration) (*wxapi.Instance, error) {
 	if id := node.Spec.ProviderID; id != "" && !strings.HasPrefix(id, providerPrefix) {
 		return nil, fmt.Errorf("node %s: provider ID %q is not from WX-ONE", node.Name, id)
 	}
-	all, err := i.all(ctx, listMaxAge)
+	all, err := i.all(ctx, maxAge)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +209,7 @@ func nodeIPs(node *v1.Node) []string {
 }
 
 func (i *instances) InstanceExists(ctx context.Context, node *v1.Node) (bool, error) {
-	in, err := i.find(ctx, node)
+	in, err := i.find(ctx, node, i.downMaxAge(node))
 	if in == nil && err == nil && node.Spec.ProviderID == "" {
 		// never matched, so its name may just differ from the instance's: not "gone"
 		return false, fmt.Errorf("node %s has no provider ID and no instance has its name; the node name must be the instance name", node.Name)
@@ -157,7 +218,7 @@ func (i *instances) InstanceExists(ctx context.Context, node *v1.Node) (bool, er
 }
 
 func (i *instances) InstanceShutdown(ctx context.Context, node *v1.Node) (bool, error) {
-	in, err := i.find(ctx, node)
+	in, err := i.find(ctx, node, i.downMaxAge(node))
 	if err != nil {
 		return false, err
 	}
@@ -165,7 +226,7 @@ func (i *instances) InstanceShutdown(ctx context.Context, node *v1.Node) (bool, 
 }
 
 func (i *instances) InstanceMetadata(ctx context.Context, node *v1.Node) (*cloudprovider.InstanceMetadata, error) {
-	in, err := i.find(ctx, node)
+	in, err := i.find(ctx, node, listMaxAge)
 	if err != nil {
 		return nil, err
 	}

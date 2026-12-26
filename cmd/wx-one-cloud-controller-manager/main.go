@@ -25,6 +25,9 @@ func main() {
 		klog.Fatalf("options: %v", err)
 	}
 	opts.KubeCloudShared.CloudProvider.Name = cloud.ProviderName
+	opts.KubeCloudShared.NodeMonitorPeriod.Duration = cloud.MonitorPeriod
+	// up to 20 % more, so that clusters started together drift apart
+	opts.NodeStatusUpdateFrequency.Duration = wait.Jitter(cloud.StatusUpdateFrequency, 0.2)
 	command := app.NewCloudControllerManagerCommand(opts, initializer, app.DefaultInitFuncConstructors,
 		names.CCMControllerAliases(), cliflag.NamedFlagSets{}, wait.NeverStop)
 	os.Exit(cli.Run(command))

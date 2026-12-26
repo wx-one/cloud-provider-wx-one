@@ -47,8 +47,13 @@ deleted. An instance counts as deleted only when the API lists the project's ins
 without it; an error or an empty project never removes a node, and neither does a node
 name that matches no instance.
 
-A node that is not Ready is looked up once a minute, all of them with one request; Ready
-nodes every 5 minutes. A deleted instance's node is gone after about 2 minutes.
+## Requests
+
+One request lists the instances for all nodes. It is made about once an hour, when a node
+joins, and when a node is not Ready: at once, then less and less often down to every 15
+minutes (a stopped instance). So the node of a deleted instance is gone after about 2
+minutes, or up to 15 minutes if the instance was stopped long before. A new address of an
+instance shows at its node within about an hour.
 
 ## Images
 

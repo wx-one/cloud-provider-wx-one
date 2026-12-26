@@ -517,3 +517,53 @@ func TestOneListPerRound(t *testing.T) {
 		t.Fatalf("%d lists after the next round", f.lists)
 	}
 }
+
+// A stopped VM is asked about less and less, and at once when its node was
+// ready in between.
+func TestNotReadyBackoff(t *testing.T) {
+	f, c, _ := setup()
+	ctx := context.Background()
+	in := c.instances
+	clock := time.Now()
+	in.now = func() time.Time { return clock }
+	n := node("n3", "vm-c")
+	rounds := func(minutes int) int {
+		before := f.lists
+		for range minutes {
+			if ok, err := in.InstanceExists(ctx, n); !ok || err != nil {
+				t.Fatal(ok, err)
+			}
+			if off, err := in.InstanceShutdown(ctx, n); !off || err != nil {
+				t.Fatal(off, err)
+			}
+			clock = clock.Add(MonitorPeriod)
+		}
+		return f.lists - before
+	}
+	if got := rounds(3); got != 3 {
+		t.Fatalf("%d lists in the first 3 minutes", got)
+	}
+	if got := rounds(57); got > 11 {
+		t.Fatalf("%d lists in the rest of the hour", got)
+	}
+	if got := rounds(24 * 60); got > 24*4 {
+		t.Fatalf("%d lists in a day", got)
+	}
+	// ready for a while, then down again: asked at once
+	clock = clock.Add(5 * time.Minute)
+	if got := rounds(1); got != 1 {
+		t.Fatalf("%d lists when it is down again", got)
+	}
+	// a failing API is asked once a round, not per node
+	f.fail["Instances"] = errors.New("down")
+	clock = clock.Add(time.Hour)
+	before := f.lists
+	for range 50 {
+		if _, err := in.InstanceExists(ctx, n); err == nil {
+			t.Fatal("no error")
+		}
+	}
+	if f.lists != before+1 {
+		t.Fatalf("%d requests to a failing API", f.lists-before)
+	}
+}
