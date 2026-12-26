@@ -1,0 +1,25 @@
+image:
+  repository: ghcr.io/wx-one/cloud-provider-wx-one
+  # default: v and the chart's appVersion
+  tag: ""
+  # sha256:...; wins over the tag
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+replicas: 1
+# false: only Services of type LoadBalancer. For a cluster whose kubelets do
+# not run with --cloud-provider=external; its nodes are left alone and are
+# found by name and private IP
+manageNodes: true
+# name of the cluster, part of the names of its load balancers
+clusterName: kubernetes
+api:
+  host: https://cmd.wx1.eu/api
+  projectId: ""
+  # a Secret with the keys username and password (a WX-ONE API key)
+  existingSecret: wx-one-api
+nodeSelector:
+  node-role.kubernetes.io/control-plane: "true"
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {memory: 256Mi}

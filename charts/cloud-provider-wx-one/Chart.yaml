@@ -1,0 +1,10 @@
+apiVersion: v2
+name: cloud-provider-wx-one
+description: Nodes and Services of type LoadBalancer on WX-ONE
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/wx-one/cloud-provider-wx-one
+sources: [https://github.com/wx-one/cloud-provider-wx-one]
+annotations:
+  artifacthub.io/license: Apache-2.0
